@@ -73,7 +73,11 @@ if [ -n "$models" ] && [ -n "$photo" ]; then
   python3 - "$base" "$photo" <<'PY'
 import base64, concurrent.futures, json, sys, urllib.error, urllib.request
 base, photo = sys.argv[1], sys.argv[2]
-body = json.dumps({"model": "faces", "input": [base64.b64encode(open(photo, "rb").read()).decode()] * 16}).encode()
+picture = base64.b64encode(open(photo, "rb").read()).decode()
+# As many copies as make a body of a few MB (enough to still be uploading when
+# refused), never past 16 pictures or about 16 MB: far under the body cap.
+copies = max(1, min(16, 16_000_000 // len(picture)))
+body = json.dumps({"model": "faces", "input": [picture] * copies}).encode()
 def call(_):
     request = urllib.request.Request(base + "/v1/embeddings", body, {"Authorization": "Bearer smoke-key", "Content-Type": "application/json"})
     try:
