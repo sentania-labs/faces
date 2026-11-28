@@ -1,0 +1,6 @@
+# Top-level dependencies. constraints.txt is the full lock of a verified build.
+onnxruntime
+numpy
+pillow
+fastapi
+uvicorn
