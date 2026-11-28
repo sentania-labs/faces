@@ -67,4 +67,23 @@ print('photo:', len(faces), 'face(s),', body['images'])"
     rm -f "/tmp/faces-smoke-$$.json"
   fi
 fi
+if [ -n "$models" ] && [ -n "$photo" ]; then
+  # A full queue answers 429 even to a caller in the middle of a large upload
+  # (not a connection reset): eight large requests at once, one slot + four waiting.
+  python3 - "$base" "$photo" <<'PY'
+import base64, concurrent.futures, json, sys, urllib.error, urllib.request
+base, photo = sys.argv[1], sys.argv[2]
+body = json.dumps({"model": "faces", "input": [base64.b64encode(open(photo, "rb").read()).decode()] * 16}).encode()
+def call(_):
+    request = urllib.request.Request(base + "/v1/embeddings", body, {"Authorization": "Bearer smoke-key", "Content-Type": "application/json"})
+    try:
+        return urllib.request.urlopen(request, timeout=300).status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+with concurrent.futures.ThreadPoolExecutor(8) as pool:
+    codes = sorted(pool.map(call, range(8)))
+print("burst:", codes, "body MB", round(len(body) / 1e6, 1))
+assert set(codes) <= {200, 429} and 429 in codes and codes.count(200) >= 5, codes
+PY
+fi
 echo "smoke: ok"

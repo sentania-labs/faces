@@ -304,6 +304,13 @@ async def embeddings(request: Request):
         return error(503, "not_ready", "the models are not loaded yet", {"Retry-After": "30"})
     # Every request past this line holds its body in memory until it is done.
     if inflight >= MAX_JOBS + MAX_QUEUE:
+        # Take the upload and drop it before answering: a refusal sent while the
+        # caller is still writing reaches it as a connection reset, not a 429.
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > MAX_BODY_BYTES:
+                break
         return error(429, "busy", "too many requests are waiting; try again shortly", {"Retry-After": "5"})
     inflight += 1
     try:

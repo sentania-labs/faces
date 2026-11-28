@@ -11,6 +11,8 @@ RUN useradd --uid 10001 --create-home --home-dir /home/app app
 COPY app /opt/faces/app
 WORKDIR /opt/faces
 USER 10001
-ENV PYTHONUNBUFFERED=1
+# HOME on the writable tmpfs: libraries that write under it must not fail on a read-only root.
+ENV PYTHONUNBUFFERED=1 \
+    HOME=/tmp
 EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-keep-alive", "75"]
