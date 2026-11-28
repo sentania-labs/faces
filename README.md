@@ -27,6 +27,8 @@ Every route but `/health` needs `Authorization: Bearer <FACES_API_KEY>`.
 ```
 
 `input` is one image or a list (JPEG, PNG or WebP; base64 or a base64 data URL).
+The detector looks at the picture scaled to fit 640 x 640, so a face needs to be
+roughly a fortieth of the long edge or more to be found.
 EXIF rotation is applied first, so boxes are in the picture as a person sees it.
 `encoding_format` is `float` (default) or `base64` (little-endian float32, the
 OpenAI convention; about a third of the size).
@@ -96,8 +98,8 @@ person's several confirmed faces (or their mean, re-normalized), not one.
 | 400 | `unsupported_format` | not JPEG, PNG or WebP |
 | 400 | `bad_request` | body is not the shape above |
 | 401 | `unauthorized` | missing or wrong key |
-| 411 | `length_required` | no Content-Length |
 | 413 | `image_too_large`, `too_many_images`, `body_too_large` | over a limit in `/v1/status` |
+| 429 | `busy` | too many requests already waiting (`Retry-After: 5`) |
 | 503 | `not_ready` | models not loaded (`Retry-After: 30`) |
 | 500 | `internal` | anything else |
 
@@ -105,7 +107,7 @@ person's several confirmed faces (or their mean, re-normalized), not one.
 
 `/v1/status`: ready or the reason not, the model block with both weight hashes, the
 limits, the detector settings. `/v1/models`: one model, with `"capabilities":
-["face"]`. `/health`: 200 once both models are loaded, 503 before (no key).
+["face"]`. `/health`: 200 once both models are loaded, 503 before (no key, no detail).
 
 ## Running it
 
@@ -121,22 +123,21 @@ Until both are there the service answers 503 and looks again every 30 s.
 |---|---|---|
 | `FACES_API_KEY` | required | the bearer key |
 | `DETECTOR_MODEL`, `RECOGNIZER_MODEL` | `/models/buffalo_l/...` | paths |
-| `DETECTOR_SHA256`, `RECOGNIZER_SHA256` | unset | when set, a file that does not match is refused |
+| `DETECTOR_SHA256`, `RECOGNIZER_SHA256` | unset | when set, a file that does not match is refused; set both in any real deployment |
 | `MODEL_ID`, `MODEL_VERSION` | `insightface/buffalo_l`, `v0.7` | reported with every vector; change them when the weights change |
 | `SERVED_MODEL_NAME` | `faces` | the name in `/v1/models` and responses |
-| `DET_EDGE` | `640` | the detector's input square; larger finds smaller faces, slower |
 | `MIN_SCORE` | `0.5` | detector confidence floor |
 | `MAX_IMAGES`, `MAX_IMAGE_BYTES`, `MAX_PIXELS`, `MAX_BODY_BYTES`, `MAX_FACES` | 16, 8 MiB, 40 MP, 96 MiB, 64 | limits |
-| `MAX_JOBS` | `1` | requests worked at once; the rest wait their turn |
+| `MAX_JOBS`, `MAX_QUEUE` | 1, 4 | requests worked at once, and how many may wait (each holds its body in memory); beyond that 429 |
 | `THREADS` | the container's CPU limit | onnxruntime threads |
 
-Nothing is kept: no image and no vector is logged or stored. One log line per
-request has counts, sizes and timings.
+Nothing is kept: no image and no vector is logged or stored. The service's own
+log line per request has counts and timings only.
 
 ## Checks
 
 `scripts/check.sh` (syntax and the tests, no model needed) and
 `scripts/smoke.sh IMAGE [MODEL_DIR [PHOTO]]` (boots the image; with a model
-directory it also finds real faces). CI runs both without models. A release is an
-annotated `vX.Y.Z` tag on `main`; the image is published once per version and never
+directory it also finds real faces). CI runs both without models. A release is a
+`vX.Y.Z` tag on `main`; the image is published once per version and never
 overwritten.

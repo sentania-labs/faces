@@ -30,7 +30,7 @@ import time
 import numpy as np
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageOps
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.engine import Engine, file_sha256
@@ -38,7 +38,10 @@ from app.engine import Engine, file_sha256
 log = logging.getLogger("faces")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
-API_KEY = os.environ["FACES_API_KEY"]
+API_KEY = os.environ.get("FACES_API_KEY", "")
+if not API_KEY:
+    # An empty key would compare equal to a missing header: refuse to run open.
+    raise SystemExit("FACES_API_KEY is not set; refusing to start without a key")
 DETECTOR_PATH = os.environ.get("DETECTOR_MODEL", "/models/buffalo_l/det_10g.onnx")
 DETECTOR_SHA256 = os.environ.get("DETECTOR_SHA256", "")
 RECOGNIZER_PATH = os.environ.get("RECOGNIZER_MODEL", "/models/buffalo_l/w600k_r50.onnx")
@@ -48,7 +51,8 @@ MODEL_ID = os.environ.get("MODEL_ID", "insightface/buffalo_l")
 MODEL_VERSION = os.environ.get("MODEL_VERSION", "v0.7")
 METHOD = "scrfd-arcface-aligned-v1"
 SERVED_NAME = os.environ.get("SERVED_MODEL_NAME", "faces")
-DET_EDGE = int(os.environ.get("DET_EDGE", 640))
+# The detector weights are exported for a fixed 640 x 640 input.
+DET_EDGE = 640
 MIN_SCORE = float(os.environ.get("MIN_SCORE", 0.5))
 MAX_IMAGES = int(os.environ.get("MAX_IMAGES", 16))
 MAX_IMAGE_BYTES = int(os.environ.get("MAX_IMAGE_BYTES", 8 * 1024 * 1024))
@@ -56,8 +60,12 @@ MAX_PIXELS = int(os.environ.get("MAX_PIXELS", 40_000_000))
 MAX_BODY_BYTES = int(os.environ.get("MAX_BODY_BYTES", 96 * 1024 * 1024))
 MAX_FACES = int(os.environ.get("MAX_FACES", 64))
 MAX_JOBS = int(os.environ.get("MAX_JOBS", 1))
-FORMATS = {"JPEG", "PNG", "WEBP"}
-Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+# Requests allowed to wait for a slot, each holding its body in memory; beyond it, 429.
+MAX_QUEUE = int(os.environ.get("MAX_QUEUE", 4))
+# MPO is what Pillow calls a JPEG with extra frames (cameras, phone HDR); the first frame is the picture.
+FORMATS = {"JPEG", "MPO", "PNG", "WEBP"}
+# The pixel cap is enforced on the header in decode_image; Pillow's own warning would only add log noise.
+Image.MAX_IMAGE_PIXELS = None
 
 
 def cpu_limit():
@@ -93,6 +101,7 @@ class State:
 
 state = State()
 slots = None
+inflight = 0
 
 
 def load():
@@ -105,6 +114,8 @@ def load():
         if want and hashes[name] != want.lower():
             state.problem = f"{name} model sha256 is {hashes[name]}, expected {want.lower()}; refusing to serve"
             return False
+    if not (DETECTOR_SHA256 and RECOGNIZER_SHA256):
+        log.warning("model hashes are not pinned (DETECTOR_SHA256, RECOGNIZER_SHA256): serving whatever is on disk as %s %s", MODEL_ID, MODEL_VERSION)
     state.hashes = hashes
     state.engine = Engine(DETECTOR_PATH, RECOGNIZER_PATH, det_edge=DET_EDGE, min_score=MIN_SCORE, threads=THREADS)
     state.problem = ""
@@ -154,7 +165,7 @@ async def crash_handler(_, exc):
 def authorize(request):
     header = request.headers.get("authorization", "")
     token = header[7:] if header.lower().startswith("bearer ") else ""
-    if not hmac.compare_digest(token.encode(), API_KEY.encode()):
+    if not token or not hmac.compare_digest(token.encode(), API_KEY.encode()):
         raise Problem(401, "unauthorized", "a valid bearer key is required")
 
 
@@ -172,7 +183,8 @@ def model_block():
 @app.get("/health")
 async def health():
     if state.engine is None:
-        return JSONResponse({"status": "loading", "detail": state.problem}, status_code=503)
+        # No detail here: this route takes no key. /v1/status has the reason.
+        return JSONResponse({"status": "loading"}, status_code=503)
     return {"status": "ok"}
 
 
@@ -191,6 +203,7 @@ async def status(request: Request):
             "max_body_bytes": MAX_BODY_BYTES,
             "max_faces_per_image": MAX_FACES,
             "max_jobs": MAX_JOBS,
+            "max_queue": MAX_QUEUE,
             "formats": sorted(FORMATS),
         },
         "detector": {"input_edge": DET_EDGE, "min_score": MIN_SCORE},
@@ -215,7 +228,7 @@ def decode_image(index, text):
     if len(text) > MAX_IMAGE_BYTES * 4 // 3 + 4:
         raise Problem(413, "image_too_large", f"input {index} is over {MAX_IMAGE_BYTES} bytes")
     try:
-        raw = base64.b64decode(text, validate=True)
+        raw = base64.b64decode("".join(text.split()), validate=True)
     except (binascii.Error, ValueError):
         raise Problem(400, "not_an_image", f"input {index} is not base64; this model takes images, not text") from None
     try:
@@ -229,7 +242,7 @@ def decode_image(index, text):
         raise
     except Image.DecompressionBombError:
         raise Problem(413, "image_too_large", f"input {index} is over {MAX_PIXELS} pixels") from None
-    except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
+    except Exception:  # noqa: BLE001 - Pillow raises many types on damaged files (struct.error in EXIF, ...)
         raise Problem(400, "not_an_image", f"input {index} could not be read as an image") from None
     return image
 
@@ -269,40 +282,65 @@ def work(inputs, encoding):
     return data, images
 
 
+async def read_body(request):
+    """The body, refused once it passes the cap whatever Content-Length claimed."""
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+        raise Problem(413, "body_too_large", f"the request is over {MAX_BODY_BYTES} bytes")
+    chunks, size = [], 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > MAX_BODY_BYTES:
+            raise Problem(413, "body_too_large", f"the request is over {MAX_BODY_BYTES} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @app.post("/v1/embeddings")
 async def embeddings(request: Request):
+    global inflight
     authorize(request)
     if state.engine is None:
-        return error(503, "not_ready", state.problem, {"Retry-After": "30"})
-    length = request.headers.get("content-length")
-    if length is None or not length.isdigit():
-        raise Problem(411, "length_required", "a Content-Length header is required")
-    if int(length) > MAX_BODY_BYTES:
-        raise Problem(413, "body_too_large", f"the request is over {MAX_BODY_BYTES} bytes")
+        return error(503, "not_ready", "the models are not loaded yet", {"Retry-After": "30"})
+    # Every request past this line holds its body in memory until it is done.
+    if inflight >= MAX_JOBS + MAX_QUEUE:
+        return error(429, "busy", "too many requests are waiting; try again shortly", {"Retry-After": "5"})
+    inflight += 1
     try:
-        body = json.loads(await request.body())
-    except (ValueError, UnicodeDecodeError):
-        raise Problem(400, "bad_request", "the body is not JSON") from None
-    if not isinstance(body, dict):
-        raise Problem(400, "bad_request", "the body must be a JSON object")
-    inputs = body.get("input")
-    if isinstance(inputs, str):
-        inputs = [inputs]
-    if not isinstance(inputs, list) or not inputs:
-        raise Problem(400, "bad_request", "input must be a base64 image or a list of them")
-    if len(inputs) > MAX_IMAGES:
-        raise Problem(413, "too_many_images", f"at most {MAX_IMAGES} images per request")
-    encoding = body.get("encoding_format") or "float"
-    if encoding not in ("float", "base64"):
-        raise Problem(400, "bad_request", "encoding_format must be float or base64")
-    started = time.monotonic()
-    async with slots:
-        waited = time.monotonic() - started
-        data, images = await asyncio.to_thread(work, inputs, encoding)
-    log.info(
-        "done: %d image(s), %d face(s), %.2f s (%.2f s queued), %s bytes",
-        len(images), len(data), time.monotonic() - started, waited, length,
-    )
+        raw = await read_body(request)
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            raise Problem(400, "bad_request", "the body is not JSON") from None
+        del raw
+        if not isinstance(body, dict):
+            raise Problem(400, "bad_request", "the body must be a JSON object")
+        inputs = body.get("input")
+        if isinstance(inputs, str):
+            inputs = [inputs]
+        if not isinstance(inputs, list) or not inputs:
+            raise Problem(400, "bad_request", "input must be a base64 image or a list of them")
+        if len(inputs) > MAX_IMAGES:
+            raise Problem(413, "too_many_images", f"at most {MAX_IMAGES} images per request")
+        encoding = body.get("encoding_format") or "float"
+        if encoding not in ("float", "base64"):
+            raise Problem(400, "bad_request", "encoding_format must be float or base64")
+        started = time.monotonic()
+        async with slots:
+            waited = time.monotonic() - started
+            try:
+                data, images = await asyncio.to_thread(work, inputs, encoding)
+            except Problem:
+                raise
+            except Exception as exc:  # noqa: BLE001 - answered here so no traceback is written
+                log.error("failed: %s", type(exc).__name__)
+                return error(500, "internal", "the service failed on this request")
+        log.info(
+            "done: %d image(s), %d face(s), %.2f s (%.2f s queued)",
+            len(images), len(data), time.monotonic() - started, waited,
+        )
+    finally:
+        inflight -= 1
     return {
         "object": "list",
         "model": SERVED_NAME,

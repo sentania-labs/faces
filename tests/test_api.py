@@ -96,6 +96,7 @@ def test_base64_encoding_is_little_endian_float32(ready):
     "body, status, reason",
     [
         ({"input": "ping"}, 400, "not_an_image"),
+        ({"input": "not base64 at all!"}, 400, "not_an_image"),
         ({"input": base64.b64encode(b"not a picture").decode()}, 400, "not_an_image"),
         ({"input": "data:image/jpeg," + "abcd"}, 400, "not_an_image"),
         ({"input": []}, 400, "bad_request"),
@@ -114,6 +115,73 @@ def test_caller_errors(ready, body, status, reason):
 def test_formats_and_size_limits(ready):
     assert post(ready, {"input": picture(100, fmt="GIF")}).json()["error"]["reason"] == "unsupported_format"
     assert post(ready, {"input": picture(2000, 600)}).json()["error"]["reason"] == "image_too_large"
+
+
+def test_damaged_exif_is_not_an_image_not_a_crash(ready, monkeypatch):
+    def broken(_):
+        raise TypeError("bad exif")
+
+    monkeypatch.setattr(main.ImageOps, "exif_transpose", broken)
+    response = post(ready, {"input": picture()})
+    assert response.status_code == 400 and response.json()["error"]["reason"] == "not_an_image"
+
+
+def test_engine_failure_is_a_500_body_not_a_traceback(ready, monkeypatch):
+    def broken(*_, **__):
+        raise RuntimeError("onnx fell over")
+
+    monkeypatch.setattr(main.state.engine, "faces", broken, raising=False)
+    response = post(ready, {"input": picture()})
+    assert response.status_code == 500 and response.json()["error"]["reason"] == "internal"
+    assert main.inflight == 0
+
+
+def test_body_cap_counts_bytes_received_not_the_header(ready, monkeypatch):
+    monkeypatch.setattr(main, "MAX_BODY_BYTES", 1000)
+
+    def chunks():
+        yield b'{"input": "'
+        for _ in range(50):
+            yield b"A" * 100
+        yield b'"}'
+
+    # A generator body is sent chunked: there is no Content-Length to trust.
+    response = ready.post("/v1/embeddings", content=chunks(), headers=KEY)
+    assert response.status_code == 413 and response.json()["error"]["reason"] == "body_too_large"
+    response = ready.post("/v1/embeddings", content=b"x" * 2000, headers=KEY)
+    assert response.status_code == 413 and main.inflight == 0
+
+
+def test_a_full_queue_is_refused(ready, monkeypatch):
+    monkeypatch.setattr(main, "inflight", main.MAX_JOBS + main.MAX_QUEUE)
+    response = post(ready, {"input": picture()})
+    assert response.status_code == 429 and response.json()["error"]["reason"] == "busy"
+    assert response.headers["retry-after"] == "5"
+
+
+def test_empty_bearer_is_refused(client):
+    assert client.get("/v1/status", headers={"Authorization": "Bearer "}).status_code == 401
+
+
+def test_refuses_to_start_without_a_key():
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if k != "FACES_API_KEY"}
+    for extra in ({}, {"FACES_API_KEY": ""}):
+        run = subprocess.run([sys.executable, "-c", "import app.main"], env={**env, **extra}, capture_output=True, text=True)
+        assert run.returncode != 0 and "FACES_API_KEY" in run.stderr
+
+
+def test_mpo_and_wrapped_base64_are_accepted(ready, monkeypatch):
+    wrapped = "\n".join(picture(100)[i : i + 60] for i in range(0, len(picture(100)), 60))
+    assert post(ready, {"input": wrapped}).status_code == 200
+    assert "MPO" in main.FORMATS
+
+
+def test_health_gives_no_detail_without_a_key(client):
+    main.state.engine, main.state.problem = None, "model files missing: /secret/path"
+    assert client.get("/health").json() == {"status": "loading"}
 
 
 def test_body_must_be_json_object(ready):

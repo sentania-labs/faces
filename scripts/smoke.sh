@@ -33,6 +33,10 @@ grep -q '"max_images"' <<<"$status"
 post() { curl -s -H "$key" -H 'Content-Type: application/json' -d "$1" "$base/v1/embeddings"; }
 grep -q '"reason":"unauthorized"' <<<"$(curl -s -H 'Content-Type: application/json' -d '{"input":"x"}' "$base/v1/embeddings")"
 grep -q '"reason":"not_found"' <<<"$(curl -s "$base/nope")"
+# Without a key the container must refuse to start at all.
+if docker run --rm -e FACES_API_KEY= "$image" python -c 'import app.main' >/dev/null 2>&1; then
+  echo "started with an empty key"; exit 1
+fi
 # A 64x64 grey PNG, generated here.
 blank=$(python3 -c "
 import base64, struct, zlib

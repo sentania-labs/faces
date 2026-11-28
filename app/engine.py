@@ -141,6 +141,8 @@ class Engine:
         if threads:
             options.intra_op_num_threads = threads
         options.inter_op_num_threads = 1
+        # Idle threads that spin burn the pod's CPU quota between requests.
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
         providers = ["CPUExecutionProvider"]
         self.detector = ort.InferenceSession(str(detector_path), options, providers=providers)
         self.recognizer = ort.InferenceSession(str(recognizer_path), options, providers=providers)
